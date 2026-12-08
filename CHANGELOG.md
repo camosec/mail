@@ -1,6 +1,6 @@
 # Nimbra changelog
 
-## [Unreleased]
+## [0.1.45] - 2026-12-08
 
 ### New
 - **Command palette.** ⌘K opens one bar for everything: type a few letters of an action, a mailbox, a label or an account and press Return. Each action shows its key, so it teaches them as you go, and the last row searches your mail for what you typed. Also in Edit › Command Palette….
