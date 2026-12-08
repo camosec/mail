@@ -3501,6 +3501,7 @@ impl Nimbra {
         }
         self.last_frame = Some(now);
         self.roll_day(cx);
+        self.pictures.drain_dropped(window);
         self.sync_html_view(window);
         if !composing_elsewhere {
             self.sync_editor(window, cx);

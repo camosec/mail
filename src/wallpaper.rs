@@ -26,8 +26,10 @@ mod mac {
     /// How much the picture is blurred, in points of the picture as shown (it is made
     /// smaller first, so the blur costs little and is as soft).
     const BLUR: f64 = 40.;
-    /// The picture is blurred at this share of its size.
+    /// The picture is blurred at this share of its size, capped to `MAX_SIDE` pixels on
+    /// its longest edge so 5K/6K wallpapers do not keep a multi-megabyte backing store.
     const SCALE: f64 = 0.25;
+    const MAX_SIDE: f64 = 512.;
 
     unsafe extern "C" {
         static _dispatch_main_q: c_void;
@@ -68,7 +70,9 @@ mod mac {
     // Core Image (CIImage, CIFilter, CIContext) and Core Animation (CALayer): linked so
     // that their classes are there to look up.
     #[link(name = "CoreImage", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        static kCIContextCacheIntermediates: *mut Object;
+    }
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" {}
 
@@ -399,10 +403,20 @@ mod mac {
             let number = |value: f64| -> *mut Object {
                 msg_send![class!(NSNumber), numberWithDouble: value]
             };
-            // Smaller first: the blur hides the detail, and costs a sixteenth.
+            // Cap the blurred wallpaper's longest edge: a 40 pt blur hides all fine detail,
+            // and 512 px keeps the backing store ~500 KB instead of ~5 MB on 5K/6K displays.
+            let orig_extent: Rect = msg_send![image, extent];
+            let max_side = orig_extent.size.width.max(orig_extent.size.height);
+            let scale_factor = if max_side > 0. {
+                (MAX_SIDE / max_side).min(SCALE)
+            } else {
+                SCALE
+            };
+            // Smaller first: the blur hides the detail, and costs a fraction.
             let scale = filter("CILanczosScaleTransform");
             let _: () = msg_send![scale, setValue: image forKey: ns_string("inputImage")];
-            let _: () = msg_send![scale, setValue: number(SCALE) forKey: ns_string("inputScale")];
+            let _: () =
+                msg_send![scale, setValue: number(scale_factor) forKey: ns_string("inputScale")];
             let small: *mut Object = msg_send![scale, outputImage];
             if small.is_null() {
                 return None;
@@ -412,14 +426,21 @@ mod mac {
             let clamped: *mut Object = msg_send![small, imageByClampingToExtent];
             let blur = filter("CIGaussianBlur");
             let _: () = msg_send![blur, setValue: clamped forKey: ns_string("inputImage")];
-            let _: () =
-                msg_send![blur, setValue: number(BLUR * SCALE) forKey: ns_string("inputRadius")];
+            let _: () = msg_send![blur, setValue: number(BLUR * scale_factor) forKey: ns_string("inputRadius")];
             let soft: *mut Object = msg_send![blur, outputImage];
             if soft.is_null() {
                 return None;
             }
-            let context: *mut Object = msg_send![class!(CIContext), context];
+            // Disable intermediate caching so Core Image does not pin GPU buffers for the app's life.
+            let no_cache: *mut Object = msg_send![class!(NSNumber), numberWithBool: false];
+            let options: *mut Object = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObject: no_cache
+                forKey: kCIContextCacheIntermediates
+            ];
+            let context: *mut Object = msg_send![class!(CIContext), contextWithOptions: options];
             let cg: *mut c_void = msg_send![context, createCGImage: soft fromRect: extent];
+            let _: () = msg_send![context, clearCaches];
             (!cg.is_null()).then_some(cg)
         }
     }

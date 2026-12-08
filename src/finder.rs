@@ -485,6 +485,7 @@ impl Nimbra {
         self.finder_people.clear();
         self.finder_sel = 0;
         self.pending_focus = Some(self.focus.clone());
+        crate::memory::settle();
         cx.notify();
     }
 

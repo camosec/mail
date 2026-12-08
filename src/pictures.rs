@@ -31,11 +31,14 @@ pub(super) const AT_ONCE: usize = 4;
 /// Retina screen (28 to 36 pt, 56 to 72 pixels). Much larger is shrunk too far to draw
 /// smoothly: GPUI scales images without mipmaps, so their edges go jagged.
 const PIXELS: u32 = 64;
+/// The widest or tallest picture decoded as an avatar; larger ones are not shown.
+const MOST_SIDE: u32 = 4096;
 /// How long a picture that just arrived takes to cover the initials.
 const FADE: Duration = Duration::from_millis(180);
 /// Past this many senders known, what is known is forgotten (and read again from the store
-/// for whoever is on screen).
-const MOST_KNOWN: usize = 2000;
+/// for whoever is on screen). Each is at most 64 × 64 on the GPU (16 KB), so this many keeps
+/// the pictures under 8 MB there.
+const MOST_KNOWN: usize = 512;
 /// The most senders waiting to be asked of the sources.
 const MOST_WAITING: usize = 256;
 
@@ -83,19 +86,39 @@ impl Face {
     }
 }
 
+/// A sender or account avatar ready for `gpui::img`: sender pictures are pre-decoded into
+/// `RenderImage` off the main thread so they bypass GPUI's unbounded `loading_assets` cache
+/// and can be explicitly evicted from the GPU atlas via `window.drop_image`.
+#[derive(Clone)]
+pub(super) enum AvatarImage {
+    Render(Arc<gpui::RenderImage>),
+    Encoded(Arc<gpui::Image>),
+}
+
+impl AvatarImage {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (AvatarImage::Render(a), AvatarImage::Render(b)) => Arc::ptr_eq(a, b),
+            (AvatarImage::Encoded(a), AvatarImage::Encoded(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// A picture as drawn, and the source it came from.
 #[derive(Clone)]
 pub(super) struct Found {
-    image: Arc<gpui::Image>,
+    image: AvatarImage,
     source: Source,
 }
 
 impl Found {
-    /// Off the main thread (where pictures arrive): laid onto white here, once, rather than
-    /// over a white disc each time it is drawn.
+    /// Off the main thread (where pictures arrive): decoded once, capped to `PIXELS`,
+    /// composited onto white if translucent, and converted to BGRA `RenderImage` so GPUI
+    /// never decodes it twice or retains it forever in its global asset cache.
     fn of(picture: Picture) -> Found {
-        let image = match on_white(&picture.bytes) {
-            Some(png) => gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+        let image = match decode_avatar(&picture.bytes) {
+            Some(render) => AvatarImage::Render(render),
             None => {
                 let format = match picture.kind {
                     ImageKind::Png => gpui::ImageFormat::Png,
@@ -103,14 +126,53 @@ impl Found {
                     ImageKind::Gif => gpui::ImageFormat::Gif,
                     ImageKind::Webp => gpui::ImageFormat::Webp,
                 };
-                gpui::Image::from_bytes(format, picture.bytes)
+                AvatarImage::Encoded(Arc::new(gpui::Image::from_bytes(format, picture.bytes)))
             }
         };
         Found {
-            image: Arc::new(image),
+            image,
             source: picture.source,
         }
     }
+}
+
+/// Decodes a sender avatar to a compact (<= `PIXELS` x `PIXELS`) opaque BGRA `RenderImage`.
+fn decode_avatar(bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
+    // Pictures come from the network: one far larger than any avatar is refused before it
+    // is decoded, so a small file can't make a huge one.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MOST_SIDE);
+    limits.max_image_height = Some(MOST_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let mut picture = reader.decode().ok()?;
+    if picture.width() > PIXELS || picture.height() > PIXELS {
+        picture = picture.thumbnail(PIXELS, PIXELS);
+    }
+    let has_alpha = picture.color().has_alpha();
+    let mut pixels = picture.into_rgba8();
+    if has_alpha {
+        for p in pixels.pixels_mut() {
+            let alpha = u32::from(p[3]);
+            if alpha < u8::MAX as u32 {
+                for channel in &mut p.0[..3] {
+                    *channel =
+                        ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                }
+                p[3] = u8::MAX;
+            }
+        }
+    }
+    // GPUI draws BGRA.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(gpui::RenderImage::new([image::Frame::new(
+        pixels,
+    )])))
 }
 
 /// A picture with see-through parts laid onto white, as a PNG with none: a logo drawn for a
@@ -391,9 +453,28 @@ pub(super) struct Pictures {
     arrivals: u64,
     /// Clears of the store still running: nothing is asked until they are done.
     clearing: usize,
+    /// Evicted decoded avatars waiting to be dropped from GPUI's GPU atlas on the next frame.
+    dropped: Vec<Arc<gpui::RenderImage>>,
 }
 
 impl Pictures {
+    fn queue_drop(dropped: &mut Vec<Arc<gpui::RenderImage>>, found: Found) {
+        if let AvatarImage::Render(img) = found.image {
+            dropped.push(img);
+        }
+    }
+
+    /// Drops evicted avatars from GPUI's GPU texture atlas.
+    pub(super) fn drain_dropped(&mut self, window: &mut gpui::Window) {
+        if self.dropped.is_empty() {
+            return;
+        }
+        for image in self.dropped.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        crate::memory::settle();
+    }
+
     /// Where pictures are looked up, for work off the main thread (`for_notification`).
     pub(super) fn lookup(&self) -> Arc<dyn Lookup> {
         self.lookup.clone()
@@ -415,6 +496,7 @@ impl Pictures {
             failed: HashSet::new(),
             arrivals: 0,
             clearing: 0,
+            dropped: Vec::new(),
         }
     }
 
@@ -487,8 +569,14 @@ impl Pictures {
             self.checking.remove(&face);
             match found {
                 Some(found) => {
-                    self.stale.remove(&face);
-                    self.known.insert(face, Known::Found(found, None));
+                    if let Some(old) = self.stale.remove(&face) {
+                        Self::queue_drop(&mut self.dropped, old);
+                    }
+                    if let Some(Known::Found(old, _)) =
+                        self.known.insert(face, Known::Found(found, None))
+                    {
+                        Self::queue_drop(&mut self.dropped, old);
+                    }
                     changed = true;
                 }
                 None => {
@@ -526,16 +614,31 @@ impl Pictures {
         self.asking.remove(&face);
         match answer {
             Ok(Some(found)) => {
-                self.stale.remove(&face);
+                if let Some(old) = self.stale.remove(&face) {
+                    Self::queue_drop(&mut self.dropped, old);
+                }
                 self.arrivals += 1;
                 let serial = face.serial(self.arrivals);
-                self.known
-                    .insert(face, Known::Found(found, Some((now, serial))));
+                if let Some(Known::Found(old, _)) = self
+                    .known
+                    .insert(face, Known::Found(found, Some((now, serial))))
+                {
+                    Self::queue_drop(&mut self.dropped, old);
+                }
                 true
             }
             Ok(None) => {
-                self.known.insert(face.clone(), Known::Nothing(now));
-                self.stale.remove(&face).is_some()
+                if let Some(Known::Found(old, _)) =
+                    self.known.insert(face.clone(), Known::Nothing(now))
+                {
+                    Self::queue_drop(&mut self.dropped, old);
+                }
+                if let Some(old) = self.stale.remove(&face) {
+                    Self::queue_drop(&mut self.dropped, old);
+                    true
+                } else {
+                    false
+                }
             }
             Err(_) => {
                 self.failed.insert(face);
@@ -557,13 +660,19 @@ impl Pictures {
             _ => true,
         });
         if self.known.len() > MOST_KNOWN {
-            self.known.clear();
+            for (_, known) in self.known.drain() {
+                if let Known::Found(found, _) = known {
+                    Self::queue_drop(&mut self.dropped, found);
+                }
+            }
         }
         if self.not_stored.len() > MOST_KNOWN {
             self.not_stored.clear();
         }
         if self.stale.len() > MOST_KNOWN {
-            self.stale.clear();
+            for (_, found) in self.stale.drain() {
+                Self::queue_drop(&mut self.dropped, found);
+            }
         }
     }
 
@@ -584,12 +693,21 @@ impl Pictures {
         self.generation += 1;
         let mut stale = std::mem::take(&mut self.stale);
         for (face, known) in self.known.drain() {
-            if let Known::Found(found, _) = known {
-                stale.insert(face, found);
+            if let Known::Found(found, _) = known
+                && let Some(old) = stale.insert(face, found)
+            {
+                Self::queue_drop(&mut self.dropped, old);
             }
         }
-        stale.retain(|_, found| enabled.contains(&found.source));
-        self.stale = stale;
+        let mut kept = HashMap::new();
+        for (face, found) in stale {
+            if enabled.contains(&found.source) {
+                kept.insert(face, found);
+            } else {
+                Self::queue_drop(&mut self.dropped, found);
+            }
+        }
+        self.stale = kept;
         self.checking.clear();
         self.not_stored.clear();
         self.waiting.clear();
@@ -635,13 +753,13 @@ pub(super) fn held(own_copy: bool, authenticity: Authenticity) -> Held {
 }
 
 /// A picture to draw, and when it arrived (and the count naming its fade), if lately.
-pub(super) type Shown = Option<(Arc<gpui::Image>, Option<(Instant, u64)>)>;
+pub(super) type Shown = Option<(AvatarImage, Option<(Instant, u64)>)>;
 
 /// Whether two faces draw the same.
 pub(super) fn same(a: &Shown, b: &Shown) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some((a, at)), Some((b, bt))) => Arc::ptr_eq(a, b) && at == bt,
+        (Some((a, at)), Some((b, bt))) => a.ptr_eq(b) && at == bt,
         _ => false,
     }
 }
@@ -661,13 +779,16 @@ pub(super) fn face_of(shown: Shown, tone: Tone, initials: &str, size: f32) -> An
     // is solid (laid onto white when it arrived, `on_white`) and cut to a circle; the
     // hairline is a ring drawn over it, not a border on its box, which would move it off
     // centre.
+    let img = match image {
+        AvatarImage::Render(render) => gpui::img(render),
+        AvatarImage::Encoded(encoded) => gpui::img(encoded),
+    };
     let picture = div()
         .absolute()
         .inset_0()
         // Sized, not only placed by its edges: an image keeps its own size otherwise.
         .child(
-            gpui::img(image)
-                .absolute()
+            img.absolute()
                 .top_0()
                 .left_0()
                 .size(dp(size))
@@ -713,7 +834,10 @@ impl Nimbra {
     /// DMARC, so a forged "From: me" never wears it. From what is in memory alone: no network.
     pub(super) fn own_picture(&self, address: &str, held: Held) -> Shown {
         let account = nimbra_core::accounts::own_account(&self.settings.accounts, address, held)?;
-        Some((self.photos.get(&account.id)?.clone(), None))
+        Some((
+            AvatarImage::Encoded(self.photos.get(&account.id)?.clone()),
+            None,
+        ))
     }
 
     /// What to draw for whoever wrote a message held as `held`: their account's picture when
@@ -894,7 +1018,10 @@ mod tests {
 
     fn found(source: Source) -> Found {
         Found {
-            image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1])),
+            image: AvatarImage::Encoded(Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                vec![1],
+            ))),
             source,
         }
     }
@@ -1190,6 +1317,28 @@ mod tests {
     fn solid_and_unreadable_pictures_are_drawn_as_they_came() {
         assert_eq!(on_white(&png(1, &[[10, 20, 30, 255]])), None);
         assert_eq!(on_white(b"not a picture"), None);
+    }
+
+    #[test]
+    fn decoded_avatars_are_capped_to_pixels_and_laid_onto_white() {
+        // An oversized 128x128 RGBA PNG is shrunk to <= PIXELS and laid onto white in BGRA.
+        let big = png(128, &vec![[200, 100, 50, 128]; 128 * 128]);
+        let render = decode_avatar(&big).expect("valid png decodes");
+        let size = render.size(0);
+        assert!(size.width.0 <= PIXELS as i32 && size.height.0 <= PIXELS as i32);
+        // Composited over white (alpha 128) then swapped to BGRA: B=152, G=177, R=227, A=255.
+        let px = &render.as_bytes(0).unwrap()[..4];
+        assert_eq!(px[3], 255);
+        assert!(px[2] > px[0], "red channel should be at index 2 in BGRA");
+        // Past MOST_SIDE, nothing is decoded.
+        let mut huge = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(MOST_SIDE + 1, 1))
+            .write_to(
+                &mut std::io::Cursor::new(&mut huge),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(decode_avatar(&huge).is_none());
     }
 
     #[test]

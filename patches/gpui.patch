@@ -15,6 +15,11 @@ Paths on macOS (Nimbra's erase.rs draws its rounded cut-outs with them): on an A
 one pass that clears, draws and resolves it, instead of four window-sized buffers held for the
 window's life. Intel Macs keep the private buffer.
 
+MetalAtlas & InstanceBufferPool on macOS: `MetalAtlas::remove` always removes keys from
+`tiles_by_key` and deallocates the tile from `BucketedAtlasAllocator`, and large polychrome
+images (>512 px, e.g. email snapshots) use dedicated exact-sized textures so dropping them
+immediately frees GPU memory. `InstanceBufferPool` caps pooled buffers and trims when idle.
+
 Cargo.toml: taffy is pinned to =0.9.2 instead of =0.9.0, for grid 1.0.1, which fixes an
 integer overflow in grid (GHSA-38c5-483c-4qqp). Keep that pin if the patch is removed.
 
@@ -291,11 +296,148 @@ index fe197a670177689ce776b6b55d439483c43921e0..01d10c569b05320405b2ad285e3872d5
              // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
              .border_pixel(visual_set.black_pixel)
              .colormap(colormap)
+diff --git a/third_party/gpui/src/platform/mac/metal_atlas.rs b/third_party/gpui/src/platform/mac/metal_atlas.rs
+index 8282530c5efdc13ca95a1f04c0f6ef1a23c8366c..6e73ca92bc49e03dda8393fefee82c533f1f063e 100644
+--- a/third_party/gpui/src/platform/mac/metal_atlas.rs
++++ b/third_party/gpui/src/platform/mac/metal_atlas.rs
+@@ -59,9 +59,10 @@ impl PlatformAtlas for MetalAtlas {
+ 
+     fn remove(&self, key: &AtlasKey) {
+         let mut lock = self.0.lock();
+-        let Some(id) = lock.tiles_by_key.get(key).map(|v| v.texture_id) else {
++        let Some(tile) = lock.tiles_by_key.remove(key) else {
+             return;
+         };
++        let id = tile.texture_id;
+ 
+         let textures = match id.kind {
+             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
+@@ -77,11 +78,11 @@ impl PlatformAtlas for MetalAtlas {
+         };
+ 
+         if let Some(mut texture) = texture_slot.take() {
++            texture.allocator.deallocate(tile.tile_id.into());
+             texture.decrement_ref_count();
+ 
+             if texture.is_unreferenced() {
+                 textures.free_list.push(id.index as usize);
+-                lock.tiles_by_key.remove(key);
+             } else {
+                 *texture_slot = Some(texture);
+             }
+@@ -95,7 +96,13 @@ impl MetalAtlasState {
+         size: Size<DevicePixels>,
+         texture_kind: AtlasTextureKind,
+     ) -> Option<AtlasTile> {
+-        {
++        // Nimbra: large polychrome images (such as email snapshots) get their own exact-sized
++        // texture so they are freed immediately on drop instead of pinning a shared atlas.
++        const DEDICATED_THRESHOLD: i32 = 512;
++        let dedicated = texture_kind == AtlasTextureKind::Polychrome
++            && (size.width.0 > DEDICATED_THRESHOLD || size.height.0 > DEDICATED_THRESHOLD);
++
++        if !dedicated {
+             let textures = match texture_kind {
+                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+@@ -104,13 +111,14 @@ impl MetalAtlasState {
+             if let Some(tile) = textures
+                 .iter_mut()
+                 .rev()
++                .filter(|texture| !texture.dedicated)
+                 .find_map(|texture| texture.allocate(size))
+             {
+                 return Some(tile);
+             }
+         }
+ 
+-        let texture = self.push_texture(size, texture_kind);
++        let texture = self.push_texture(size, texture_kind, dedicated);
+         texture.allocate(size)
+     }
+ 
+@@ -118,6 +126,7 @@ impl MetalAtlasState {
+         &mut self,
+         min_size: Size<DevicePixels>,
+         kind: AtlasTextureKind,
++        dedicated: bool,
+     ) -> &mut MetalAtlasTexture {
+         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+             width: DevicePixels(1024),
+@@ -128,7 +137,15 @@ impl MetalAtlasState {
+             width: DevicePixels(16384),
+             height: DevicePixels(16384),
+         };
+-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
++        let min_dedicated = Size {
++            width: DevicePixels(min_size.width.0.max(1)),
++            height: DevicePixels(min_size.height.0.max(1)),
++        };
++        let size = if dedicated {
++            min_dedicated.min(&MAX_ATLAS_SIZE)
++        } else {
++            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
++        };
+         let texture_descriptor = metal::TextureDescriptor::new();
+         texture_descriptor.set_width(size.width.into());
+         texture_descriptor.set_height(size.height.into());
+@@ -163,6 +180,7 @@ impl MetalAtlasState {
+             allocator: etagere::BucketedAtlasAllocator::new(size.into()),
+             metal_texture: AssertSend(metal_texture),
+             live_atlas_keys: 0,
++            dedicated,
+         };
+ 
+         if let Some(ix) = index {
+@@ -191,6 +209,7 @@ struct MetalAtlasTexture {
+     allocator: BucketedAtlasAllocator,
+     metal_texture: AssertSend<metal::Texture>,
+     live_atlas_keys: u32,
++    dedicated: bool,
+ }
+ 
+ impl MetalAtlasTexture {
 diff --git a/third_party/gpui/src/platform/mac/metal_renderer.rs b/third_party/gpui/src/platform/mac/metal_renderer.rs
-index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424ef2a050f 100644
+index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..66c85b78941fe8ceb3e818e5453619dad5caf5a2 100644
 --- a/third_party/gpui/src/platform/mac/metal_renderer.rs
 +++ b/third_party/gpui/src/platform/mac/metal_renderer.rs
-@@ -117,8 +117,37 @@ pub(crate) struct MetalRenderer {
+@@ -56,10 +56,13 @@ pub(crate) struct InstanceBufferPool {
+     buffers: Vec<metal::Buffer>,
+ }
+ 
++const DEFAULT_INSTANCE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
++const MAX_POOLED_INSTANCE_BUFFERS: usize = 2;
++
+ impl Default for InstanceBufferPool {
+     fn default() -> Self {
+         Self {
+-            buffer_size: 2 * 1024 * 1024,
++            buffer_size: DEFAULT_INSTANCE_BUFFER_SIZE,
+             buffers: Vec::new(),
+         }
+     }
+@@ -90,10 +93,19 @@ impl InstanceBufferPool {
+     }
+ 
+     pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
+-        if buffer.size == self.buffer_size {
++        if buffer.size == self.buffer_size && self.buffers.len() < MAX_POOLED_INSTANCE_BUFFERS {
+             self.buffers.push(buffer.metal_buffer)
+         }
+     }
++
++    /// Nimbra: when windows settle, drop surplus buffers and shrink oversized pools back to default.
++    pub(crate) fn trim_idle(&mut self) {
++        if self.buffer_size > DEFAULT_INSTANCE_BUFFER_SIZE {
++            self.reset(DEFAULT_INSTANCE_BUFFER_SIZE);
++        } else if self.buffers.len() > 1 {
++            self.buffers.truncate(1);
++        }
++    }
+ }
+ 
+ pub(crate) struct MetalRenderer {
+@@ -117,8 +129,37 @@ pub(crate) struct MetalRenderer {
      path_intermediate_texture: Option<metal::Texture>,
      path_intermediate_msaa_texture: Option<metal::Texture>,
      path_sample_count: u32,
@@ -333,7 +475,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
  #[repr(C)]
  pub struct PathRasterizationVertex {
      pub xy_position: Point<ScaledPixels>,
-@@ -143,7 +172,10 @@ impl MetalRenderer {
+@@ -143,7 +184,10 @@ impl MetalRenderer {
          layer.set_device(&device);
          layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
          layer.set_opaque(false);
@@ -345,7 +487,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
          unsafe {
              let _: () = msg_send![&*layer, setAllowsNextDrawableTimeout: NO];
              let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: YES];
-@@ -274,6 +306,12 @@ impl MetalRenderer {
+@@ -274,6 +318,12 @@ impl MetalRenderer {
              path_intermediate_texture: None,
              path_intermediate_msaa_texture: None,
              path_sample_count: PATH_SAMPLE_COUNT,
@@ -358,7 +500,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
          }
      }
  
-@@ -306,11 +344,9 @@ impl MetalRenderer {
+@@ -306,11 +356,9 @@ impl MetalRenderer {
                  setDrawableSize: size
              ];
          }
@@ -373,7 +515,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
      }
  
      fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
-@@ -334,7 +370,14 @@ impl MetalRenderer {
+@@ -334,7 +382,14 @@ impl MetalRenderer {
          if self.path_sample_count > 1 {
              let mut msaa_descriptor = texture_descriptor;
              msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
@@ -389,7 +531,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
              msaa_descriptor.set_sample_count(self.path_sample_count as _);
              self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
          } else {
-@@ -350,6 +393,20 @@ impl MetalRenderer {
+@@ -350,6 +405,21 @@ impl MetalRenderer {
          // nothing to do
      }
  
@@ -404,13 +546,14 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
 +        if self.frames_at_rest >= REST_FRAMES && self.drawables != RESTING_DRAWABLES {
 +            self.drawables = RESTING_DRAWABLES;
 +            self.layer.set_maximum_drawable_count(RESTING_DRAWABLES);
++            self.instance_buffer_pool.lock().trim_idle();
 +        }
 +    }
 +
      pub fn draw(&mut self, scene: &Scene) {
          let layer = self.layer.clone();
          let viewport_size = layer.drawable_size();
-@@ -357,6 +414,19 @@ impl MetalRenderer {
+@@ -357,6 +427,19 @@ impl MetalRenderer {
              (viewport_size.width.ceil() as i32).into(),
              (viewport_size.height.ceil() as i32).into(),
          );
@@ -430,7 +573,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
          let drawable = if let Some(drawable) = layer.next_drawable() {
              drawable
          } else {
-@@ -367,6 +437,52 @@ impl MetalRenderer {
+@@ -367,6 +450,52 @@ impl MetalRenderer {
              return;
          };
  
@@ -483,7 +626,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
          loop {
              let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
  
-@@ -461,7 +577,6 @@ impl MetalRenderer {
+@@ -461,7 +590,6 @@ impl MetalRenderer {
                          paths,
                          instance_buffer,
                          &mut instance_offset,
@@ -491,7 +634,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
                          command_buffer,
                      );
  
-@@ -552,7 +667,6 @@ impl MetalRenderer {
+@@ -552,7 +680,6 @@ impl MetalRenderer {
          paths: &[Path<ScaledPixels>],
          instance_buffer: &mut InstanceBuffer,
          instance_offset: &mut usize,
@@ -499,7 +642,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
          command_buffer: &metal::CommandBufferRef,
      ) -> bool {
          if paths.is_empty() {
-@@ -583,13 +697,21 @@ impl MetalRenderer {
+@@ -583,13 +710,21 @@ impl MetalRenderer {
          command_encoder.set_render_pipeline_state(&self.paths_rasterization_pipeline_state);
  
          align_offset(instance_offset);
@@ -523,7 +666,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
              }));
          }
          let vertices_bytes_len = mem::size_of_val(vertices.as_slice());
-@@ -605,8 +727,8 @@ impl MetalRenderer {
+@@ -605,8 +740,8 @@ impl MetalRenderer {
          );
          command_encoder.set_vertex_bytes(
              PathRasterizationInputIndex::ViewportSize as u64,
@@ -534,7 +677,7 @@ index 9e5d6ec5ff02c74b4f0acfada8eee3d002bfd06b..5fc8675728e04c2674e478bf2aa8c424
          );
          command_encoder.set_fragment_buffer(
              PathRasterizationInputIndex::Vertices as u64,
-@@ -787,6 +909,18 @@ impl MetalRenderer {
+@@ -787,6 +922,18 @@ impl MetalRenderer {
              SpriteInputIndex::AtlasTexture as u64,
              Some(intermediate_texture),
          );
