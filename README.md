@@ -46,10 +46,10 @@
 
 - **Fast by nature.** Native Rust, drawn on the GPU, no Electron. Mailboxes open from an encrypted local store and refresh in the background, so the app opens straight into your mail.
 - **One key for everything.** `E` done, `H` snooze, `V` move, `R` reply, `S` star, `/` search, `Z` undo, and `⌘K` finds any action by typing it. Hints show the key only while it would do something, `?` lists them all, and any of them can be changed in Settings › Shortcuts.
-- **Split inbox.** Gmail's Primary, Updates, Promotions and Social, each with its unread count, plus Starred, Important, Snoozed, Reminders, Drafts, Sent, Done, All Mail, Spam, Trash and your labels. IMAP accounts keep one inbox.
-- **Snooze and reminders.** Quick times, or any day and time from the calendar; “Only if nobody replies” turns a snooze into a reminder. Works for Gmail and IMAP.
+- **Split inbox.** Gmail's Primary, Updates, Promotions and Social, each with its unread count, plus Starred, Important, Snoozed, Reminders, Drafts, Sent, Done, All Mail, Spam, Trash and your labels. Microsoft, IMAP and JMAP accounts keep one inbox.
+- **Snooze and reminders.** Quick times, or any day and time from the calendar; “Only if nobody replies” turns a snooze into a reminder. Works on every account.
 - **Block senders.** Their mail goes straight to a Blocked label and never notifies. It uses the same label as Spark, so a list kept there carries on.
-- **Every account in one place.** Several Gmail, Microsoft and IMAP accounts, All inboxes merged newest first, one search across every account (or just the ones you pick), and replies that go out from the right address. Nimbra opens again on the account and mailbox you left.
+- **Every account in one place.** Several Gmail, Microsoft, IMAP and JMAP accounts, All inboxes merged newest first, one search across every account (or just the ones you pick), and replies that go out from the right address. Nimbra opens again on the account and mailbox you left.
 - **Conversations that read well.** Every message folds to one line, the latest included, and can show newest first. Emails you have read, and the ones next to the open conversation, open at once. People show their profile picture instead of initials, from Apple Contacts, brand logos (BIMI) and, once you turn them on, Gravatar, company sites or Google's copy of their icons, in the order you choose.
 - **Find people fast.** As you type a name in search, People offers the people you write with (and your Apple Contacts, when on); picking one, or typing `with:` and an address, finds all mail with them.
 - **Apple Contacts, if you want it** (on the Mac). Off by default; turned on in Settings › Privacy & Security, it suggests your contacts as you write and shows their photos. Read on this Mac and never sent anywhere.
@@ -70,7 +70,7 @@ Download it from [Releases](https://github.com/nimbra-mail/desktop/releases):
 
 Nimbra updates itself on all three, and [CHANGELOG.md](CHANGELOG.md) has what's new. Nimbra is in alpha: expect rough edges.
 
-Sign in with Google or Microsoft, or add any IMAP account with its password; [Connecting your mail](docs/accounts.md) has the details.
+Sign in with Google or Microsoft, add any IMAP account with its password, or a JMAP account (Fastmail, Stalwart and others) with its password or an API token; [Connecting your mail](docs/accounts.md) has the details.
 
 To build it yourself on a Mac, with a Rust toolchain and Xcode 26:
 
@@ -121,7 +121,7 @@ Nimbra counts two things, anonymously: how many computers open it each day, and 
 
 - [Using Nimbra](docs/guide.md): reading, printing, organising, snooze, blocking, writing
 - [Keyboard shortcuts](docs/keys.md)
-- [Connecting your mail](docs/accounts.md): Gmail, Microsoft, IMAP and several accounts
+- [Connecting your mail](docs/accounts.md): Gmail, Microsoft, IMAP, JMAP and several accounts
 - [Privacy and security](docs/privacy.md), with the telemetry in full
 - [Developing Nimbra](docs/development.md) and [testing](docs/testing.md)
 
