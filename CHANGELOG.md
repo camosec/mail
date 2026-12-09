@@ -1,6 +1,6 @@
 # Nimbra changelog
 
-## [Unreleased]
+## [0.1.46] - 2026-12-09
 
 ### New
 - **Choose where attachments are saved.** Settings › General › Save attachments to: Downloads, a folder you choose, or Ask each time for a Save dialog. Save's tooltip names the folder, and if a chosen folder is gone (an unplugged drive), the file goes to Downloads and Nimbra says so.
