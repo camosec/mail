@@ -1,6 +1,6 @@
 # Nimbra changelog
 
-## [Unreleased]
+## [0.1.48] - 2026-12-09
 
 ### New
 - **A conversation opens on what is new.** Its unread messages show open where they are instead of folded, and leaving a conversation folds it back to how it first showed. Thanks, [kwinchester531](https://github.com/kwinchester531).
