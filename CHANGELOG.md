@@ -1,6 +1,6 @@
 # Nimbra changelog
 
-## [Unreleased]
+## [0.1.49] - 2026-12-10
 
 ### New
 - **Empty Spam and Trash in one step.** Right-click Spam or Trash in the sidebar and pick Empty spam or Empty trash: after you confirm, everything in it is deleted from the server for good, not only what the list has loaded. With All inboxes shown, it empties that folder in every account. Thanks, [krzysztof-grobelny](https://github.com/krzysztof-grobelny), for the suggestion.
