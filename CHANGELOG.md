@@ -1,16 +1,15 @@
 # Nimbra changelog
 
-## [Unreleased]
+## [0.1.50] - 2026-12-10
 
 ### New
-- **Write a reply under its conversation.** Reply, Reply all and Forward now open under the conversation, across the pane, so the email you're answering stays in view while you write. Drag its top edge to make it taller. A button in its header pops it out to float and docks it back, and opening another conversation floats it. A new message floats as before. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Write a reply under its conversation.** Reply, Reply all and Forward now open under the conversation, across the pane, so the email you're answering stays in view while you write. Drag its top edge to make it taller. A button in its header pops it out to float and docks it back, and opening another conversation floats it. The next reply opens the way you left the last one. A new message floats as before. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **See where a link goes before you click it.** Hover a link in an email and a pill at the bottom left of the reading pane shows its real address, with the site's name standing out, in the reader and in the original view. A link's text can say anything, so a look-alike site shows as the letters it really is, and an address hidden behind a name and an @ shows the site it really goes to. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Changed
-- **The composer opens where you left it.** Pop a reply out and the next one floats too; put it back under its conversation and replies open there again. A floating composer opens where you last moved it, at the size you left it.
+- **A floating composer opens where you left it.** Move or resize the composer and the next one opens in the same place, at the same size.
 - **Open in its own window replaces Full page.** ⇧⌘F and the menu now open the message you're writing in a window of its own, in front, in the composer's colours. The floating composer no longer dims the mail: an HTML email shows around it and still scrolls. The signature sits right under what you write, a click below the text writes at its end, and the quoted message shows without "> " before each line. Thanks, [kwinchester531](https://github.com/kwinchester531).
-- **A reply under its conversation sits flush in the pane.** It runs edge to edge with a line on top, its fields, text and buttons in line with the attachments above, in the original view and the reader alike. Under a thread's attachments there is as much room as at their side.
-- **The composer's footer and From match their neighbours.** Docked beside the open sidebar, a reply's footer is as tall as the sidebar's, so the lines above them meet. Your picture in From is as small as the recipients' in their chips, with the same room before the address.
+- **Your picture in From matches the recipients'.** In the composer, your picture in From is as small as the recipients' pictures in their chips, with the same room before the address.
 
 ### Fixed
 - **A conversation deleted forever stays gone.** Deleting a conversation forever while Nimbra was checking for mail could bring it back to the list for a few seconds, though the server had deleted it. It now stays out. Thanks, [kwinchester531](https://github.com/kwinchester531), for the fix and the report.
