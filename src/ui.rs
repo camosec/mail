@@ -148,7 +148,9 @@ pub fn kbd(t: &Theme, key: &str) -> Div {
 /// Mono has no ⌘, ⌥ or ⌃, so they came from a fallback font, smaller than the letters
 /// and off their line, and its own ⇧, ↵, ⌫ and arrows don't match them.
 fn key_label(key: &str, color: Hsla) -> Div {
-    let mut row = div().flex().flex_none().items_center();
+    // A hair between the symbols, and between them and the letters (⇧⌘↵, ⇧Space), as the
+    // Mac's menus space them.
+    let mut row = div().flex().flex_none().items_center().gap(dp(1.5));
     let mut run = String::new();
     for ch in crate::shortcuts::shown(key).chars() {
         let name = match ch {
@@ -172,9 +174,10 @@ fn key_label(key: &str, color: Hsla) -> Div {
         if !run.is_empty() {
             row = row.child(mono(std::mem::take(&mut run), color));
         }
-        // Up to the letters' line: GPUI sets Geist Mono's capitals a little above the middle
-        // of the line the icons are centred on, more so on a Mac.
-        let up = if cfg!(target_os = "macos") { 1. } else { 0.5 };
+        // On the letters' line: GPUI sets Geist Mono's capitals a little above the middle of
+        // the line the icons are centred on, but not on a Mac, where a glyph centred on the
+        // line already sits on the capitals' middle (measured: lifting it 1pt left it 1pt high).
+        let up = if cfg!(target_os = "macos") { 0. } else { 0.5 };
         row = row.child(icon(name, 11., color).relative().top(dp(-up)));
     }
     if !run.is_empty() {
@@ -389,6 +392,16 @@ pub fn primary_fill(level: f32) -> gpui::Background {
     };
     let (from, to) = crate::theme::primary();
     gradient(90., mix(from), mix(to))
+}
+
+/// A progress bar's fill: the primary buttons' gradient, or in Mono, whose buttons are dark
+/// grey, the text colour, so the bar shows on a dark card as on a light one.
+pub fn bar_fill(t: &Theme) -> gpui::Background {
+    if crate::theme::colors() == crate::theme::Colors::Mono {
+        t.text.into()
+    } else {
+        primary_fill(0.)
+    }
 }
 
 /// Each primary button's glow, by key: whether the pointer is on it, and the fade toward
